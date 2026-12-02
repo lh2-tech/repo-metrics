@@ -33,7 +33,7 @@ RUN npm install -g jscpd@5
 # scc — the one hard, non-fallback-able requirement. TARGETARCH is set
 # automatically by BuildKit; mapped to scc's own release-asset naming.
 ARG TARGETARCH
-ARG SCC_VERSION=4.0.0
+ARG SCC_VERSION=3.7.0
 RUN set -eux; \
     case "${TARGETARCH}" in \
         amd64) SCC_ARCH=x86_64 ;; \

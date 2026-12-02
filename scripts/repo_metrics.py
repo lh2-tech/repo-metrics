@@ -45,6 +45,7 @@ import traceback
 from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+import repo_id  # noqa: E402  (shared repo id lib, spec v1)
 from workspace_paths import resolve_out  # noqa: E402  (single outputs root)
 
 HERE = Path(__file__).resolve().parent
@@ -208,16 +209,33 @@ def docker_available() -> bool:
 # ── repo list parsing ────────────────────────────────────────────────────────
 
 class RepoSpec:
-    __slots__ = ("raw", "platform", "full_name", "clone_url", "local_path", "name")
+    __slots__ = ("raw", "platform", "full_name", "clone_url", "local_path", "name", "host")
 
     def __init__(self, raw: str, platform: str, full_name: str,
-                 clone_url: Optional[str], local_path: Optional[Path]):
+                 clone_url: Optional[str], local_path: Optional[Path],
+                 host: Optional[str] = None):
         self.raw = raw
+        self.host = host
         self.platform = platform
         self.full_name = full_name
         self.clone_url = clone_url
         self.local_path = local_path
         self.name = full_name.replace("/", "__") or (local_path.name if local_path else "repo")
+
+
+def parse_host(netloc: Optional[str]) -> Optional[str]:
+    """Real host from a netloc: lowercase, no user:pass@, no port."""
+    if not netloc:
+        return None
+    host = netloc.rsplit("@", 1)[-1].split(":", 1)[0].strip().lower()
+    return host or None
+
+
+def strip_credentials(url: Optional[str]) -> Optional[str]:
+    """Remove user[:pass]@ from a URL; scp-style and plain paths pass through."""
+    if not url:
+        return None
+    return re.sub(r"^([a-z][a-z0-9+.\-]*://)[^/@]*@", r"\1", url.strip(), flags=re.I)
 
 
 def parse_repo_entry(raw: str, default_platform: str = "github",
@@ -244,7 +262,7 @@ def parse_repo_entry(raw: str, default_platform: str = "github",
         platform = ("gitlab" if "gitlab" in host.lower() else
                     "github" if "github" in host.lower() else
                     "bitbucket" if "bitbucket" in host.lower() else "git")
-        return RepoSpec(entry, platform, path, f"https://{host}/{path}.git", None)
+        return RepoSpec(entry, platform, path, f"https://{host}/{path}.git", None, parse_host(host))
 
     url = re.match(r"^https?://([^/]+)/(.+?)(?:\.git)?/?$", entry)
     if url:
@@ -254,12 +272,12 @@ def parse_repo_entry(raw: str, default_platform: str = "github",
         platform = ("gitlab" if "gitlab" in host.lower() else
                     "github" if "github" in host.lower() else
                     "bitbucket" if "bitbucket" in host.lower() else "git")
-        return RepoSpec(entry, platform, path, f"https://{host}/{path}.git", None)
+        return RepoSpec(entry, platform, path, f"https://{host}/{path}.git", None, parse_host(host))
 
     if re.match(r"^[\w.-]+(/[\w.-]+)+$", entry):
         if default_platform == "gitlab":
-            return RepoSpec(entry, "gitlab", entry, f"https://{gitlab_host}/{entry}.git", None)
-        return RepoSpec(entry, "github", entry, f"https://github.com/{entry}.git", None)
+            return RepoSpec(entry, "gitlab", entry, f"https://{gitlab_host}/{entry}.git", None, parse_host(gitlab_host))
+        return RepoSpec(entry, "github", entry, f"https://github.com/{entry}.git", None, "github.com")
 
     return None
 
@@ -1106,7 +1124,24 @@ CSV_COLUMNS = [
     "contributors", "first_commit", "last_commit",
     "duplication_scanned_lines", "duplication_clones", "duplicated_lines",
     "measurement_seconds", "status", "error",
+    # repo id (spec v1): appended, existing column order unchanged
+    "host", "repo_uid", "source_key", "id_version", "uid_basis", "uid_branch", "root_count",
 ]
+
+
+def collect_ids(spec: RepoSpec, clone_path: Path, default_branch: str, has_git: bool) -> Dict[str, Any]:
+    """Repo id fields. Remote is the credential-free clone URL; local folders use their origin, else None."""
+    remote = strip_credentials(spec.clone_url)
+    host = spec.host
+    if spec.local_path and has_git:
+        probe = run(["git", "remote", "get-url", "origin"], spec.local_path, 60)
+        remote = strip_credentials(probe.out.strip()) if probe.ok and probe.out.strip() else None
+        m = re.match(r"^[a-z][a-z0-9+.\-]*://([^/]+)/", remote or "", re.I) or re.match(r"^(?:[^@/\s]+@)?([^:/\s]+):(?!//)", remote or "")
+        host = parse_host(m.group(1)) if m else None
+    ids = repo_id.compute(str(clone_path) if has_git else None, remote=remote, host=host,
+                          default_branch=default_branch or None, vcs="git" if has_git else "non-git")
+    ids["host"] = host
+    return ids
 
 
 def process_repo(spec: RepoSpec, cfg: argparse.Namespace, scc_bin: str,
@@ -1143,6 +1178,8 @@ def process_repo(spec: RepoSpec, cfg: argparse.Namespace, scc_bin: str,
             row["default_branch"] = default
             if cfg.branch_mode in ("latest", "largest") and branch != default:
                 run(["git", "checkout", "--force", branch], clone_path, 600)
+
+        row.update(collect_ids(spec, clone_path, str(row.get("default_branch") or ""), has_git))
 
         row.update(collect_loc(scc_bin, clone_path, cfg.exclude_dirs, cfg.scc_timeout,
                                cfg.data_languages))
@@ -1253,6 +1290,8 @@ def write_outputs(rows: List[Dict[str, Any]], out_dir: Path) -> None:
         "non_merge_commits_total": sum(int(r.get("non_merge_commits") or 0) for r in ok),
         "duplication_engines": dict(engines),
         "build_test_status_counts": dict(statuses),
+        "repos": [{k: r.get(k) for k in ("repo", "host", "repo_uid", "source_key", "id_version", "uid_basis", "uid_branch", "root_count")}
+                  for r in rows],
         "failures": [{"repo": r.get("repo"), "error": r.get("error")} for r in failed],
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
